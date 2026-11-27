@@ -3,6 +3,7 @@ import sys
 import csv
 import glob
 import hashlib
+from datetime import datetime
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
@@ -14,6 +15,47 @@ CALENDAR_DIR = os.path.expanduser('~/PythonProject/calendar')
 TOKEN_PATH = os.path.join(CALENDAR_DIR, 'token.json')
 CREDENTIALS_PATH = os.path.join(CALENDAR_DIR, 'credentials.json')
 BATCH_SIZE = 20
+
+
+def normalize_dt(dt_str):
+    if not dt_str:
+        return ''
+    try:
+        return datetime.fromisoformat(dt_str.replace('Z', '+00:00')).isoformat()
+    except ValueError:
+        return dt_str.strip()
+
+
+def has_event_changed(existing, desired):
+    if (existing.get('summary') or '') != (desired.get('summary') or ''):
+        return True
+    if (existing.get('location') or '') != (desired.get('location') or ''):
+        return True
+    if (existing.get('description') or '') != (desired.get('description') or ''):
+        return True
+
+    ex_start = existing.get('start', {})
+    de_start = desired.get('start', {})
+    if normalize_dt(ex_start.get('dateTime')) != normalize_dt(de_start.get('dateTime')):
+        return True
+
+    ex_end = existing.get('end', {})
+    de_end = desired.get('end', {})
+    if normalize_dt(ex_end.get('dateTime')) != normalize_dt(de_end.get('dateTime')):
+        return True
+
+    return False
+
+
+def execute_in_batches(service, requests, callback):
+    batch = service.new_batch_http_request(callback=callback)
+    for i, (req_id, req) in enumerate(requests):
+        batch.add(req, request_id=req_id)
+        if (i + 1) % BATCH_SIZE == 0:
+            batch.execute()
+            batch = service.new_batch_http_request(callback=callback)
+    if len(requests) % BATCH_SIZE != 0:
+        batch.execute()
 
 
 def main():
@@ -69,65 +111,84 @@ def main():
 
         print(f"Syncing {len(events_to_sync)} total event(s) in batches of {BATCH_SIZE}...")
 
-        counts = {'created': 0, 'updated': 0, 'failed': 0}
+        counts = {'created': 0, 'updated': 0, 'unchanged': 0, 'failed': 0}
         events_by_id = {ev['id']: ev for ev in events_to_sync}
-        events_to_update = []
+        existing_ids = []
 
+        # 1. Try inserting new events
         def insert_callback(request_id, response, exception):
             ev = events_by_id.get(request_id, {})
             title = ev.get('summary', request_id)
             if exception is not None:
                 if isinstance(exception, HttpError) and exception.resp.status == 409:
-                    events_to_update.append(ev)
+                    existing_ids.append(request_id)
                 else:
                     counts['failed'] += 1
-                    print(f"[FAILED]  {title} -> {exception}")
+                    print(f"[FAILED]    {title} -> {exception}")
             else:
                 counts['created'] += 1
-                print(f"[CREATED] {title} ({ev['start']['dateTime']}) | {response.get('htmlLink')}")
+                print(f"[CREATED]   {title} ({ev['start']['dateTime']}) | {response.get('htmlLink')}")
 
-        batch = service.new_batch_http_request(callback=insert_callback)
-        for i, event in enumerate(events_to_sync):
-            batch.add(
-                service.events().insert(calendarId='primary', body=event),
-                request_id=event['id']
-            )
-            if (i + 1) % BATCH_SIZE == 0:
-                batch.execute()
-                batch = service.new_batch_http_request(callback=insert_callback)
+        insert_requests = [
+            (ev['id'], service.events().insert(calendarId='primary', body=ev))
+            for ev in events_to_sync
+        ]
+        execute_in_batches(service, insert_requests, insert_callback)
 
-        if len(events_to_sync) % BATCH_SIZE != 0:
-            batch.execute()
-
-        # Patch any existing events that returned 409 Conflict
-        if events_to_update:
-            def update_callback(request_id, response, exception):
+        # 2. Fetch existing events to see if any fields actually changed
+        events_to_patch = []
+        if existing_ids:
+            def get_callback(request_id, response, exception):
                 ev = events_by_id.get(request_id, {})
                 title = ev.get('summary', request_id)
                 if exception is not None:
                     counts['failed'] += 1
-                    print(f"[FAILED]  {title} (update) -> {exception}")
+                    print(f"[FAILED]    {title} (fetch) -> {exception}")
+                elif has_event_changed(response, ev):
+                    events_to_patch.append(ev)
+                else:
+                    counts['unchanged'] += 1
+                    print(f"[UNCHANGED] {title} ({ev['start']['dateTime']})")
+
+            get_requests = [
+                (ev_id, service.events().get(calendarId='primary', eventId=ev_id))
+                for ev_id in existing_ids
+            ]
+            execute_in_batches(service, get_requests, get_callback)
+
+        # 3. Patch only events that changed
+        if events_to_patch:
+            def patch_callback(request_id, response, exception):
+                ev = events_by_id.get(request_id, {})
+                title = ev.get('summary', request_id)
+                if exception is not None:
+                    counts['failed'] += 1
+                    print(f"[FAILED]    {title} (update) -> {exception}")
                 else:
                     counts['updated'] += 1
-                    print(f"[UPDATED] {title} ({ev['start']['dateTime']}) | {response.get('htmlLink')}")
+                    print(f"[UPDATED]   {title} ({ev['start']['dateTime']}) | {response.get('htmlLink')}")
 
-            update_batch = service.new_batch_http_request(callback=update_callback)
-            for i, event in enumerate(events_to_update):
-                patch_body = {k: v for k, v in event.items() if k != 'id'}
-                update_batch.add(
-                    service.events().patch(calendarId='primary', eventId=event['id'], body=patch_body),
-                    request_id=event['id']
+            patch_requests = [
+                (
+                    ev['id'],
+                    service.events().patch(
+                        calendarId='primary',
+                        eventId=ev['id'],
+                        body={k: v for k, v in ev.items() if k != 'id'}
+                    )
                 )
-                if (i + 1) % BATCH_SIZE == 0:
-                    update_batch.execute()
-                    update_batch = service.new_batch_http_request(callback=update_callback)
+                for ev in events_to_patch
+            ]
+            execute_in_batches(service, patch_requests, patch_callback)
 
-            if len(events_to_update) % BATCH_SIZE != 0:
-                update_batch.execute()
-
-        print("------------------------------------------")
-        print(f"Summary: Created: {counts['created']} | Updated: {counts['updated']} | Failed: {counts['failed']}")
-        print("------------------------------------------")
+        print("------------------------------------------------------------------")
+        print(
+            f"Summary: Created: {counts['created']} | "
+            f"Updated: {counts['updated']} | "
+            f"Unchanged: {counts['unchanged']} | "
+            f"Failed: {counts['failed']}"
+        )
+        print("------------------------------------------------------------------")
 
         if counts['failed'] > 0:
             sys.exit(1)
