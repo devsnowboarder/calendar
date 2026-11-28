@@ -19,7 +19,7 @@ DB_CONFIG = {
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 EXPORT_CSV_PATH = os.path.join(BASE_DIR, 'events.csv')
 
-SETUP_AND_SEED_SQL = """
+FULL_PIPELINE_SQL = """
 USE fastsnow_activities;
 
 DROP TABLE IF EXISTS activities;
@@ -75,31 +75,11 @@ FROM activities
 ORDER BY start_datetime ASC;
 """
 
-SELECT_SQL = """
-USE fastsnow_activities;
 
-SELECT
-    summary,
-    location,
-    description,
-    DATE_FORMAT(start_datetime, '%Y-%m-%dT%H:%i:%s') AS start_datetime,
-    DATE_FORMAT(end_datetime, '%Y-%m-%dT%H:%i:%s') AS end_datetime,
-    timezone
-FROM activities
-ORDER BY start_datetime ASC;
-"""
-
-
-def run_remote_sql(sql_script, output_mode="default", retries=3, retry_delay=3):
-    """Pipes SQL over SSH to the remote mysql CLI with automatic retry for SSH throttling."""
+def run_remote_sql(sql_script, output_mode="batch", retries=5, backoff_delays=(10, 20, 35, 50)):
+    """Pipes SQL over a single SSH session with keepalives and exponential backoff."""
     ssh_target = f"{SSH_CONFIG['ssh_username']}@{SSH_CONFIG['ssh_host']}"
-
-    if output_mode == "table":
-        format_flag = "--table "
-    elif output_mode == "batch":
-        format_flag = "--batch "
-    else:
-        format_flag = ""
+    format_flag = f"--{output_mode} " if output_mode in ("table", "batch") else ""
 
     remote_cmd = (
         f"MYSQL_PWD={shlex.quote(DB_CONFIG['password'])} "
@@ -108,7 +88,11 @@ def run_remote_sql(sql_script, output_mode="default", retries=3, retry_delay=3):
     )
     ssh_cmd = [
         'ssh',
-        '-o', 'ConnectTimeout=10',
+        '-o', 'BatchMode=yes',
+        '-o', 'ConnectTimeout=15',
+        '-o', 'ServerAliveInterval=15',
+        '-o', 'ServerAliveCountMax=3',
+        '-o', 'TCPKeepAlive=yes',
         '-p', str(SSH_CONFIG['ssh_port']),
         ssh_target,
         remote_cmd,
@@ -126,24 +110,16 @@ def run_remote_sql(sql_script, output_mode="default", retries=3, retry_delay=3):
 
         err_msg = result.stderr.strip()
         if result.returncode == 255 and attempt < retries:
-            print(f"SSH connection closed (attempt {attempt}/{retries}). Retrying in {retry_delay}s...")
-            time.sleep(retry_delay)
+            delay = backoff_delays[min(attempt - 1, len(backoff_delays) - 1)]
+            print(f"SSH connection reset/closed (attempt {attempt}/{retries}). Retrying in {delay}s...")
+            time.sleep(delay)
             continue
 
         raise RuntimeError(f"Remote MySQL command failed (exit {result.returncode}): {err_msg}")
 
 
-def setup_seed_and_preview(sql_script=SETUP_AND_SEED_SQL):
-    """Rebuilds table, inserts seed data, and prints the resulting table in one SSH session."""
-    output = run_remote_sql(sql_script, output_mode="table")
-    print("Recreated 'activities' table and inserted rows successfully.")
-    if output.strip():
-        print("\nCurrent rows in 'activities':")
-        print(output)
-
-
-def export_activities_to_csv(output_path=EXPORT_CSV_PATH, sql_script=SELECT_SQL):
-    """Queries the activities table in tab-separated batch mode and writes a standard CSV file."""
+def rebuild_seed_and_export(output_path=EXPORT_CSV_PATH, sql_script=FULL_PIPELINE_SQL):
+    """Rebuilds table, inserts rows, prints preview, and exports events.csv in ONE SSH connection."""
     raw_tsv = run_remote_sql(sql_script, output_mode="batch")
     lines = [line for line in raw_tsv.splitlines() if line.strip()]
 
@@ -159,14 +135,16 @@ def export_activities_to_csv(output_path=EXPORT_CSV_PATH, sql_script=SELECT_SQL)
         ]
         rows.append(cols)
 
+    print("Recreated 'activities' table and inserted rows successfully:")
+    for r in rows:
+        print(" | ".join(r))
+
     with open(output_path, mode='w', encoding='utf-8', newline='') as f:
-        writer = csv.writer(f, quoting=csv.QUOTE_MINIMAL)
+        writer = csv.writer(f, quoting=csv.QUOTE_MINIMAL, lineterminator='\n')
         writer.writerows(rows)
 
-    print(f"Exported {len(rows) - 1} row(s) to '{output_path}'.")
+    print(f"\nExported {len(rows) - 1} row(s) to '{output_path}'.")
 
 
 if __name__ == '__main__':
-    setup_seed_and_preview()
-    time.sleep(2)
-    export_activities_to_csv()
+    rebuild_seed_and_export()
