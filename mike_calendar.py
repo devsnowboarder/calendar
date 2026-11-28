@@ -52,6 +52,7 @@ def build_event_from_row(row, file_path, line_num):
 
     event = {
         'id': event_id,
+        'status': 'confirmed',
         'summary': summary,
         'location': row.get('location', '').strip(),
         'description': row.get('description', '').strip(),
@@ -71,7 +72,7 @@ def build_event_from_row(row, file_path, line_num):
     return event
 
 
-def execute_batches(service, calendar_id, records_by_id, failed_rows, update_existing=False, is_retry=False):
+def execute_batches(service, calendar_id, records_by_id, failed_rows, update_existing=True, is_retry=False):
     """Executes event inserts in batches, logging API failures to failed_rows."""
     conflicts_to_update = []
     rate_limited_ids = []
@@ -119,7 +120,7 @@ def execute_batches(service, calendar_id, records_by_id, failed_rows, update_exi
         if i + BATCH_SIZE < len(record_list):
             time.sleep(0.5)
 
-    # Optional Upsert: Patch existing events that returned 409
+    # Upsert: Patch existing events (including restoring 'cancelled' trashed events via status='confirmed')
     if update_existing and conflicts_to_update:
         print(f"Updating {len(conflicts_to_update)} existing events...")
 
@@ -148,7 +149,7 @@ def execute_batches(service, calendar_id, records_by_id, failed_rows, update_exi
         retry_map = {eid: records_by_id[eid] for eid in rate_limited_ids}
         execute_batches(
             service, calendar_id, retry_map, failed_rows,
-            update_existing=False, is_retry=True
+            update_existing=update_existing, is_retry=True
         )
 
 
@@ -178,7 +179,8 @@ def main():
     parser = argparse.ArgumentParser(description="Bulk upload CSV events to Google Calendar.")
     parser.add_argument('--source-dir', default=BASE_DIR, help=f"Directory to read CSVs from (default: {BASE_DIR})")
     parser.add_argument('--calendar', default='primary', help="Target Calendar ID (default: primary)")
-    parser.add_argument('--update', action='store_true', help="Update existing events on 409 conflict")
+    parser.add_argument('--no-update', dest='update', action='store_false', help="Skip existing events instead of updating them")
+    parser.set_defaults(update=True)
     parser.add_argument('--dry-run', action='store_true', help="Validate CSVs without calling the API")
     args = parser.parse_args()
 
