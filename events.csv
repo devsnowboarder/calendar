@@ -1,2 +1,3 @@
 summary,location,description,start_datetime,end_datetime,timezone
-Team Sync,Conference Room A,Weekly status update meeting,2026-11-28T11:00:00,2026-11-28T12:00:00,America/Los_Angeles
+Team Sync,Conference Room A,Weekly status update meeting,2026-11-28T14:00:00,2026-11-28T15:00:00,America/Los_Angeles
+Team Sync,testing Room A,Weekly status update meeting,2026-11-28T15:00:00,2026-11-28T16:00:00,America/Los_Angeles
