@@ -31,6 +31,7 @@ echo "1/2: Running mike_calendar_app.py"
 echo "=========================================="
 python3 mike_calendar_app.py
 
+
 echo "=========================================="
 echo "2/2: Running mike_calendar.py"
 echo "=========================================="
